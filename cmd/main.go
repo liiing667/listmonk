@@ -77,6 +77,10 @@ type App struct {
 	// Global state that stores data on an available remote update.
 	update *AppUpdate
 	sync.Mutex
+
+	// Per-media locks serialize delete/retry attempts so concurrent requests
+	// for the same item cannot race storage and database reclamation.
+	mediaDeleteLocks sync.Map
 }
 
 var (

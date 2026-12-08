@@ -3,13 +3,16 @@ package main
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"image"
+	"io"
 	"mime"
 	"mime/multipart"
 	"net/http"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/disintegration/imaging"
 	"github.com/knadh/listmonk/internal/media"
@@ -161,7 +164,7 @@ func (a *App) UploadMedia(c *echo.Context) error {
 	}
 
 	// Upload the file to the media store.
-	fName, err = a.media.Put(fName, contentType, src)
+	fName, err = a.putMediaObject(fName, contentType, src)
 	if err != nil {
 		a.log.Printf("error uploading file: %v", err)
 		return echo.NewHTTPError(http.StatusInternalServerError,
@@ -303,18 +306,126 @@ func (a *App) UpdateMedia(c *echo.Context) error {
 // DeleteMedia handles deletion of uploaded media.
 func (a *App) DeleteMedia(c *echo.Context) error {
 
-	// Delete the media from the DB. The query returns the filename.
 	id := getID(c)
-	fname, err := a.core.DeleteMedia(id)
+	lock := a.mediaDeleteLock(id)
+	lock.Lock()
+	defer lock.Unlock()
+
+	// Fetch the record first. The database row is removed only after every
+	// storage object has been reclaimed. This keeps the same DELETE endpoint
+	// usable as a retry after a transient storage/occupation failure.
+	m, err := a.core.GetMedia(id, "", "", a.media)
 	if err != nil {
 		return err
 	}
 
-	// Delete the files from the media store.
-	a.media.Delete(fname)
-	a.media.Delete(thumbPrefix + fname)
+	if err := a.reclaimMediaFiles(m); err != nil {
+		a.recordMediaDeletionFailure(m, err)
+		a.log.Printf("error deleting media %d (%s): %v", id, m.Filename, err)
+		return echo.NewHTTPError(http.StatusConflict, fmt.Sprintf(
+			"media %d (%s) could not be fully deleted: %v. A retryable deletion record was preserved; retry DELETE /api/media/%d after the occupied storage object is released.",
+			id, m.Filename, err, id))
+	}
+
+	// The storage objects are gone. Remove the DB row (and its retry record
+	// via the foreign-key cascade if one exists).
+	if _, err := a.core.DeleteMedia(id); err != nil {
+		a.log.Printf("error deleting media DB record %d after storage cleanup: %v", id, err)
+		return echo.NewHTTPError(http.StatusInternalServerError,
+			a.i18n.Ts("globals.messages.errorDeleting", "name", "{globals.terms.media}", "error", err.Error()))
+	}
 
 	return c.JSON(http.StatusOK, okResp{true})
+}
+
+func (a *App) mediaDeleteLock(id int) *sync.Mutex {
+	value, _ := a.mediaDeleteLocks.LoadOrStore(id, &sync.Mutex{})
+	return value.(*sync.Mutex)
+}
+
+// putMediaObject stores an upload and retries with a fresh name when the
+// filesystem provider reports an exclusive-create collision. The initial DB
+// check handles sequential duplicates; this closes the concurrent race where
+// two requests resolve and upload the same sanitized name at the same time.
+func (a *App) putMediaObject(name, contentType string, src io.ReadSeeker) (string, error) {
+	candidate := name
+	for attempt := 0; attempt < 10; attempt++ {
+		if _, err := src.Seek(0, io.SeekStart); err != nil {
+			return "", err
+		}
+
+		storedName, err := a.media.Put(candidate, contentType, src)
+		if err == nil {
+			return storedName, nil
+		}
+		if !errors.Is(err, media.ErrObjectExists) {
+			return "", err
+		}
+
+		suffix, err := generateRandomString(8)
+		if err != nil {
+			return "", err
+		}
+		candidate = appendSuffixToFilename(name, suffix)
+	}
+
+	return "", fmt.Errorf("could not allocate a unique storage filename for %q", name)
+}
+
+// reclaimMediaFiles deletes the original and all known thumbnail names.
+// Missing objects are treated as already reclaimed by the store providers.
+func (a *App) reclaimMediaFiles(m media.Media) error {
+	var errs []error
+
+	deleteObject := func(name string) {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return
+		}
+		if err := a.media.Delete(name); err != nil {
+			errs = append(errs, fmt.Errorf("delete %q: %w", name, err))
+		}
+	}
+
+	deleteObject(m.Filename)
+	if m.Thumb != "" && m.Thumb != m.Filename {
+		deleteObject(m.Thumb)
+	}
+
+	// Current and historical records may use the conventional thumbnail name
+	// even when the thumb column is empty or stores the vector original.
+	conventionalThumb := thumbPrefix + m.Filename
+	if m.Thumb != conventionalThumb {
+		deleteObject(conventionalThumb)
+	}
+
+	return errors.Join(errs...)
+}
+
+// recordMediaDeletionFailure persists a retryable reclaim attempt. The media
+// row remains in place, so the next DELETE /api/media/:id retries the same
+// objects without losing identity or affecting other media items.
+func (a *App) recordMediaDeletionFailure(m media.Media, deleteErr error) {
+	if a.db == nil {
+		return
+	}
+
+	_, err := a.db.Exec(`
+		INSERT INTO media_deletion_jobs
+			(media_id, provider, filename, thumb_filename, status, attempts, last_error, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, 'pending', 1, $5, NOW(), NOW())
+		ON CONFLICT (media_id) DO UPDATE SET
+			provider = EXCLUDED.provider,
+			filename = EXCLUDED.filename,
+			thumb_filename = EXCLUDED.thumb_filename,
+			status = 'pending',
+			attempts = media_deletion_jobs.attempts + 1,
+			last_error = EXCLUDED.last_error,
+			updated_at = NOW()
+	`, m.ID, m.Provider, m.Filename, m.Thumb, deleteErr.Error())
+	if err != nil {
+		a.log.Printf("error recording media deletion retry for %d: %v", m.ID, err)
+	}
 }
 
 // ServeS3Media serves media files stored in S3 when the public URL is a relative path.

@@ -180,8 +180,26 @@ CREATE TABLE media (
     meta             JSONB NOT NULL DEFAULT '{}',
     created_at       TIMESTAMP WITH TIME ZONE DEFAULT NOW()
 );
-DROP INDEX IF EXISTS idx_media_filename; CREATE INDEX idx_media_filename ON media(provider, filename);
+DROP INDEX IF EXISTS idx_media_filename; CREATE UNIQUE INDEX idx_media_filename ON media(provider, filename);
 DROP INDEX IF EXISTS idx_media_tags; CREATE INDEX idx_media_tags ON media USING GIN(tags);
+
+-- Retryable media storage reclamation records. A row is created when storage
+-- deletion fails while the media row is retained. The same DELETE endpoint
+-- retries the stored object names after the occupation/error is cleared.
+DROP TABLE IF EXISTS media_deletion_jobs CASCADE;
+CREATE TABLE media_deletion_jobs (
+    id               BIGSERIAL PRIMARY KEY,
+    media_id         INTEGER NOT NULL UNIQUE REFERENCES media(id) ON DELETE CASCADE ON UPDATE CASCADE,
+    provider         TEXT NOT NULL DEFAULT '',
+    filename         TEXT NOT NULL,
+    thumb_filename   TEXT NOT NULL DEFAULT '',
+    status           TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'retrying', 'completed', 'failed')),
+    attempts         INTEGER NOT NULL DEFAULT 0,
+    last_error       TEXT NOT NULL DEFAULT '',
+    created_at       TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    updated_at       TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+);
+CREATE INDEX idx_media_deletion_jobs_status ON media_deletion_jobs(status);
 
 -- campaign_media
 DROP TABLE IF EXISTS campaign_media CASCADE;

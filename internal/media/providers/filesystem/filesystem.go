@@ -33,9 +33,14 @@ func (c *Client) Put(filename string, cType string, src io.ReadSeeker) (string, 
 	// Get the directory path
 	dir := getDir(c.opts.UploadPath)
 
-	// Read the  file contents.
-	out, err := os.OpenFile(filepath.Join(dir, filename), os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0664)
+	// Create exclusively so concurrent uploads that resolve to the same name
+	// cannot truncate each other's original bytes. The handler retries with a
+	// unique suffix when ErrObjectExists is returned.
+	out, err := os.OpenFile(filepath.Join(dir, filename), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0664)
 	if err != nil {
+		if os.IsExist(err) {
+			return "", fmt.Errorf("%w: %s", media.ErrObjectExists, filename)
+		}
 		return "", err
 	}
 	defer out.Close()
@@ -64,6 +69,11 @@ func (c *Client) Delete(file string) error {
 	dir := getDir(c.opts.UploadPath)
 
 	err := os.Remove(filepath.Join(dir, file))
+	if err != nil && os.IsNotExist(err) {
+		// Deletion is idempotent: a retry after a partial/failed reclaim should
+		// not fail because an already-removed object is absent.
+		return nil
+	}
 	return err
 }
 

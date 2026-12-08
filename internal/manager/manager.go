@@ -807,7 +807,11 @@ func (m *Manager) applyInlineImages(body string, cache map[string]string) (strin
 			return tag
 		}
 
-		cid, ok := cache[src]
+		// Query parameters and equivalent URL encodings refer to the same
+		// stored object. Cache by the canonical filename so 16 references to
+		// one image produce one attachment and one Content-ID.
+		key := mediaReferenceKey(fname)
+		cid, ok := cache[key]
 		if !ok {
 			if a, c, err := m.store.GetInlineAttachmentByFilename(fname); err == nil {
 				atts = append(atts, a)
@@ -815,12 +819,12 @@ func (m *Manager) applyInlineImages(body string, cache map[string]string) (strin
 			} else {
 				m.log.Printf("inline image %q not embedded: %v", src, err)
 			}
-			cache[src] = cid
+			cache[key] = cid
 		}
 		if cid == "" {
 			return tag
 		}
-		return reImgSrc.ReplaceAllString(tag, `${1}src="cid:`+cid+`"`)
+		return replaceImageSrc(tag, "cid:"+cid)
 	})
 
 	return out, atts
@@ -855,19 +859,20 @@ func (m *Manager) applyArchiveImages(body string, cache map[string]string) strin
 			return tag
 		}
 
-		u, ok := cache[src]
+		key := mediaReferenceKey(fname)
+		u, ok := cache[key]
 		if !ok {
 			s, err := m.store.GetMediaURLByFilename(fname)
 			if err != nil {
 				m.log.Printf("archive image %q not resolved: %v", src, err)
 			}
 			u = s
-			cache[src] = u
+			cache[key] = u
 		}
 		if u == "" {
 			return tag
 		}
-		return reImgSrc.ReplaceAllString(tag, `${1}src="`+u+`"`)
+		return replaceImageSrc(tag, u)
 	})
 }
 
@@ -888,6 +893,27 @@ func filenameFromSrc(src string) string {
 		p = u.Path
 	}
 	return path.Base(p)
+}
+
+// mediaReferenceKey returns the stable identity of a media reference. Query
+// strings and fragments are ignored, and percent-encoding is normalized by
+// url.Parse. The returned key is the media filename used for store lookups.
+func mediaReferenceKey(src string) string {
+	return filenameFromSrc(src)
+}
+
+// replaceImageSrc replaces the src attribute in a matched <img> tag without
+// interpreting '$' sequences in the new URL as regexp replacement variables.
+// This matters for filenames containing characters such as '$'.
+func replaceImageSrc(tag, src string) string {
+	return reImgSrc.ReplaceAllStringFunc(tag, func(match string) string {
+		loc := reImgSrc.FindStringSubmatchIndex(match)
+		if len(loc) < 4 || loc[2] < 0 || loc[3] < 0 {
+			return match
+		}
+		whitespace := match[loc[2]:loc[3]]
+		return whitespace + `src="` + src + `"`
+	})
 }
 
 // MakeAttachmentHeader returns a textproto.MIMEHeader for an email

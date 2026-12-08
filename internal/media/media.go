@@ -1,12 +1,17 @@
 package media
 
 import (
+	"errors"
 	"io"
 
 	"github.com/knadh/listmonk/models"
 	"github.com/lib/pq"
 	"gopkg.in/volatiletech/null.v6"
 )
+
+// ErrObjectExists is returned by stores that support exclusive object creation
+// when a Put target already exists. Callers can allocate another name and retry.
+var ErrObjectExists = errors.New("media object already exists")
 
 // Storage provider names.
 const (
