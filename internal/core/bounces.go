@@ -1,6 +1,9 @@
 package core
 
 import (
+	"context"
+	"database/sql"
+	"errors"
 	"net/http"
 	"strings"
 
@@ -67,27 +70,122 @@ func (c *Core) RecordBounce(b models.Bounce) error {
 		return echo.NewHTTPError(http.StatusBadRequest, c.i18n.Ts("globals.messages.invalidData")+": "+b.Type)
 	}
 
-	_, err := c.q.RecordBounce.Exec(b.SubscriberUUID,
+	// Derive a stable report/recipient-scoped key. The key makes retries and
+	// duplicate deliveries from multiple receiver instances idempotent without
+	// collapsing distinct reports for the same person and bounce type.
+	b.EventKey = b.EventIdentityKey()
+
+	var (
+		subscriberID int
+		recordedType string
+	)
+	err := c.q.RecordBounce.QueryRowxContext(context.Background(), b.SubscriberUUID,
 		b.Email,
 		b.CampaignUUID,
 		b.Type,
 		b.Source,
 		b.Meta,
 		b.CreatedAt,
-		action.Count,
-		action.Action)
+		b.EventKey,
+		b.ReportID,
+		b.ReportIdentity,
+		b.RecipientKey,
+	).Scan(&subscriberID, &recordedType)
 
 	if err != nil {
-		// Ignore the error if it complained of no subscriber.
+		// A bounce without a resolvable subscriber follows the legacy contract
+		// and is not a processing failure.
+		if errors.Is(err, sql.ErrNoRows) {
+			c.log.Printf("bounced subscriber (%s / %s) not found", b.SubscriberUUID, b.Email)
+			return nil
+		}
+
 		if pqErr, ok := err.(*pq.Error); ok && pqErr.Column == "subscriber_id" {
 			c.log.Printf("bounced subscriber (%s / %s) not found", b.SubscriberUUID, b.Email)
 			return nil
 		}
 
 		c.log.Printf("error recording bounce: %v", err)
+		return err
 	}
 
-	return err
+	// Apply the threshold action in a row-locked transaction. Counting after
+	// the event is committed and locking the subscriber serializes the check
+	// across concurrent processes/instances. The old CTE computed its count
+	// from one statement snapshot and could miss a threshold when two events
+	// for the same subscriber were committed concurrently.
+	tx, err := c.db.Beginx()
+	if err != nil {
+		c.log.Printf("error beginning bounce threshold transaction: %v", err)
+		return err
+	}
+	defer tx.Rollback()
+
+	var subscriberStatus string
+	if err := tx.Get(&subscriberStatus,
+		`SELECT status FROM subscribers WHERE id = $1 FOR UPDATE`, subscriberID); err != nil {
+		c.log.Printf("error locking bounced subscriber %d: %v", subscriberID, err)
+		return err
+	}
+
+	var bounceCount int
+	if err := tx.Get(&bounceCount,
+		`SELECT COUNT(*) FROM bounces WHERE subscriber_id = $1 AND type = $2`,
+		subscriberID, recordedType); err != nil {
+		c.log.Printf("error counting bounces for subscriber %d: %v", subscriberID, err)
+		return err
+	}
+
+	if bounceCount >= action.Count {
+		switch action.Action {
+		case "blocklist":
+			if _, err := tx.Exec(`
+				UPDATE subscribers
+				SET status = 'blocklisted', updated_at = NOW()
+				WHERE id = $1 AND status <> 'blocklisted'
+			`, subscriberID); err != nil {
+				c.log.Printf("error blocklisting bounced subscriber %d: %v", subscriberID, err)
+				return err
+			}
+			c.log.Printf("bounce threshold reached (%d %s bounces); subscriber %d blocklisted",
+				bounceCount, recordedType, subscriberID)
+
+		case "unsubscribe":
+			if _, err := tx.Exec(`
+				UPDATE subscriber_lists
+				SET status = 'unsubscribed', updated_at = NOW()
+				WHERE subscriber_id = $1 AND status <> 'unsubscribed'
+			`, subscriberID); err != nil {
+				c.log.Printf("error unsubscribing bounced subscriber %d: %v", subscriberID, err)
+				return err
+			}
+			c.log.Printf("bounce threshold reached (%d %s bounces); subscriber %d unsubscribed",
+				bounceCount, recordedType, subscriberID)
+
+		case "delete":
+			if _, err := tx.Exec(`DELETE FROM subscribers WHERE id = $1`, subscriberID); err != nil {
+				c.log.Printf("error deleting bounced subscriber %d: %v", subscriberID, err)
+				return err
+			}
+			c.log.Printf("bounce threshold reached (%d %s bounces); subscriber %d deleted",
+				bounceCount, recordedType, subscriberID)
+
+		case "none", "":
+			// Keep all distinct bounce history. Sending suppression is driven
+			// by the subscriber/list status rather than deleting events.
+
+		default:
+			return echo.NewHTTPError(http.StatusBadRequest,
+				c.i18n.Ts("globals.messages.invalidData")+": bounce.action="+action.Action)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		c.log.Printf("error committing bounce threshold transaction: %v", err)
+		return err
+	}
+
+	return nil
 }
 
 // BlocklistBouncedSubscribers blocklists subscribers matching bounce IDs or filters.

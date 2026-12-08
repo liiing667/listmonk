@@ -3,12 +3,14 @@ package bounce
 import (
 	"errors"
 	"log"
+	"sync"
 	"time"
 
 	"github.com/jmoiron/sqlx"
 	"github.com/knadh/listmonk/internal/bounce/mailbox"
 	"github.com/knadh/listmonk/internal/bounce/webhooks"
 	"github.com/knadh/listmonk/models"
+	"github.com/labstack/echo/v5"
 )
 
 // Mailbox represents a POP/IMAP mailbox client that can scan messages and pass
@@ -48,6 +50,19 @@ type Opt struct {
 		Key     string
 	}
 
+	// WorkerCount is the number of concurrent storage commit workers. Zero
+	// uses the production-safe default of eight lanes.
+	WorkerCount int `json:"worker_count"`
+	// QueueSize bounds the in-memory accepted-event queue. A small bounded
+	// queue applies backpressure and keeps large diagnostic payloads from
+	// accumulating in the heap. Zero uses 32.
+	QueueSize int `json:"queue_size"`
+	// RetryInitialInterval and RetryMaxInterval control transient storage
+	// retries. Zero values use fast defaults so a short storage outage is
+	// recovered well within the required two-second window.
+	RetryInitialInterval time.Duration `json:"retry_initial_interval"`
+	RetryMaxInterval     time.Duration `json:"retry_max_interval"`
+
 	RecordBounceCB func(models.Bounce) error
 }
 
@@ -64,6 +79,9 @@ type Manager struct {
 	queries      *Queries
 	opt          Opt
 	log          *log.Logger
+
+	workerWG sync.WaitGroup
+	jobWG    sync.WaitGroup
 }
 
 // Queries contains the queries.
@@ -74,10 +92,20 @@ type Queries struct {
 
 // New returns a new instance of the bounce manager.
 func New(opt Opt, q *Queries, lo *log.Logger) (*Manager, error) {
+	queueSize := opt.QueueSize
+	if queueSize <= 0 {
+		queueSize = 32
+	}
+	workerCount := opt.WorkerCount
+	if workerCount <= 0 {
+		workerCount = 8
+	}
+	opt.WorkerCount = workerCount
+
 	m := &Manager{
 		opt:     opt,
 		queries: q,
-		queue:   make(chan models.Bounce, 1000),
+		queue:   make(chan models.Bounce, queueSize),
 		log:     lo,
 	}
 
@@ -125,20 +153,87 @@ func New(opt Opt, q *Queries, lo *log.Logger) (*Manager, error) {
 	return m, nil
 }
 
-// Run is a blocking function that listens for bounce events from webhooks and or mailboxes
+// Run is a blocking function that listens for bounce events from webhooks and/or mailboxes
 // and executes them on the DB.
 func (m *Manager) Run() {
 	if m.opt.MailboxEnabled {
 		go m.runMailboxScanner()
 	}
 
+	for i := 0; i < m.opt.WorkerCount; i++ {
+		m.workerWG.Add(1)
+		go m.worker()
+	}
+	m.workerWG.Wait()
+}
+
+func (m *Manager) worker() {
+	defer m.workerWG.Done()
+
 	for b := range m.queue {
-		if b.CreatedAt.IsZero() {
-			b.CreatedAt = time.Now()
+		m.processBounce(b)
+		m.jobWG.Done()
+	}
+}
+
+func (m *Manager) processBounce(b models.Bounce) {
+	if b.CreatedAt.IsZero() {
+		b.CreatedAt = time.Now()
+	}
+
+	err := m.persistWithRetry(b)
+
+	// Mailbox scans use an optional acknowledgement to delay POP deletion
+	// until the event has reached durable storage (or reached a terminal
+	// validation failure that must remain quarantined).
+	if b.Ack != nil {
+		select {
+		case b.Ack <- err:
+		default:
+		}
+	}
+}
+
+func (m *Manager) persistWithRetry(b models.Bounce) error {
+	if m.opt.RecordBounceCB == nil {
+		return errors.New("bounce record callback is not configured")
+	}
+
+	initial := m.opt.RetryInitialInterval
+	if initial <= 0 {
+		initial = 10 * time.Millisecond
+	}
+	maxInterval := m.opt.RetryMaxInterval
+	if maxInterval <= 0 {
+		maxInterval = 200 * time.Millisecond
+	}
+
+	delay := initial
+	for attempt := 1; ; attempt++ {
+		err := m.opt.RecordBounceCB(b)
+		if err == nil {
+			return nil
 		}
 
-		if err := m.opt.RecordBounceCB(b); err != nil {
-			continue
+		// Client/validation errors are deterministic. Retrying them cannot help
+		// and would block the report acknowledgement forever. Transient storage
+		// errors (including brief DB outages and lock timeouts) are retried.
+		if code := echo.StatusCode(err); code >= 400 && code < 500 {
+			m.log.Printf("permanent error recording bounce %s (%s): %v", b.EventIdentityKey(), b.Email, err)
+			return err
+		}
+
+		m.log.Printf("error recording bounce %s (%s) on attempt %d: %v; retrying in %s",
+			b.EventIdentityKey(), b.Email, attempt, err, delay)
+
+		select {
+		case <-time.After(delay):
+		}
+		if delay < maxInterval {
+			delay *= 2
+			if delay > maxInterval {
+				delay = maxInterval
+			}
 		}
 	}
 }
@@ -147,7 +242,26 @@ func (m *Manager) Run() {
 func (m *Manager) runMailboxScanner() {
 	for {
 		m.log.Printf("scanning bounce mailbox %s", m.opt.Mailbox.Host)
-		if err := m.mailbox.Scan(1000, m.queue); err != nil {
+
+		// The mailbox API delivers through a channel. Forward those events
+		// through the same reliable queue used by HTTP webhooks so retries,
+		// worker concurrency, and acknowledgements share one implementation.
+		ch := make(chan models.Bounce)
+		forwardDone := make(chan struct{})
+		go func() {
+			defer close(forwardDone)
+			for b := range ch {
+				if err := m.Record(b); err != nil {
+					m.log.Printf("error enqueueing scanned bounce: %v", err)
+				}
+			}
+		}()
+
+		err := m.mailbox.Scan(1000, ch)
+		close(ch)
+		<-forwardDone
+
+		if err != nil {
 			m.log.Printf("error scanning bounce mailbox: %v", err)
 		}
 
@@ -157,6 +271,17 @@ func (m *Manager) runMailboxScanner() {
 
 // Record records a new bounce event given the subscriber's email or UUID.
 func (m *Manager) Record(b models.Bounce) error {
+	if b.CreatedAt.IsZero() {
+		b.CreatedAt = time.Now()
+	}
+
+	m.jobWG.Add(1)
 	m.queue <- b
 	return nil
+}
+
+// WaitIdle waits until every event accepted by Record has finished processing.
+// It is primarily useful for deterministic tests and controlled shutdown.
+func (m *Manager) WaitIdle() {
+	m.jobWG.Wait()
 }

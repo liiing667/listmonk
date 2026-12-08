@@ -306,12 +306,21 @@ CREATE TABLE bounces (
     type             bounce_type NOT NULL DEFAULT 'hard',
     source           TEXT NOT NULL DEFAULT '',
     meta             JSONB NOT NULL DEFAULT '{}',
-    created_at       TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+    created_at       TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    -- Stable idempotency identity for one recipient event in one report.
+    event_key        TEXT NULL,
+    report_id        TEXT NULL,
+    report_identity  TEXT NULL,
+    recipient_key    TEXT NULL
 );
 DROP INDEX IF EXISTS idx_bounces_sub_id; CREATE INDEX idx_bounces_sub_id ON bounces(subscriber_id);
 DROP INDEX IF EXISTS idx_bounces_camp_id; CREATE INDEX idx_bounces_camp_id ON bounces(campaign_id);
 DROP INDEX IF EXISTS idx_bounces_source; CREATE INDEX idx_bounces_source ON bounces(source);
 DROP INDEX IF EXISTS idx_bounces_date; CREATE INDEX idx_bounces_date ON bounces(created_at);
+CREATE UNIQUE INDEX IF EXISTS idx_bounces_event_key ON bounces(event_key) WHERE event_key IS NOT NULL AND event_key <> '';
+CREATE INDEX IF NOT EXISTS idx_bounces_report_id ON bounces(report_id);
+CREATE INDEX IF NOT EXISTS idx_bounces_report_identity ON bounces(report_identity);
+CREATE INDEX IF NOT EXISTS idx_bounces_sub_type_created ON bounces(subscriber_id, type, created_at);
 
 -- roles
 DROP TABLE IF EXISTS roles CASCADE;

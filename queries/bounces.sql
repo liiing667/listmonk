@@ -1,33 +1,59 @@
 -- name: record-bounce
--- Insert a bounce and count the bounces for the subscriber and either unsubscribe them,
+-- Insert one idempotent bounce event. Threshold actions are applied by the
+-- application in a row-locked transaction so concurrent instances cannot miss
+-- the threshold. Distinct reports always get distinct event keys and rows.
 WITH sub AS (
     SELECT id, status FROM subscribers WHERE CASE WHEN $1 != '' THEN uuid = $1::UUID ELSE email = $2 END
 ),
 camp AS (
     SELECT id FROM campaigns WHERE $3 != '' AND uuid = $3::UUID
-),
-num AS (
-    -- Add a +1 to include the current insertion that is happening.
-    SELECT COUNT(*) + 1 AS num FROM bounces WHERE subscriber_id = (SELECT id FROM sub) AND type = $4
-),
--- block1 and block2 will run when $8 = 'blocklist' and the number of bounces exceed $8.
-block1 AS (
-    UPDATE subscribers SET status='blocklisted'
-    WHERE $9 = 'blocklist' AND (SELECT num FROM num) >= $8 AND id = (SELECT id FROM sub) AND (SELECT status FROM sub) != 'blocklisted'
-),
-block2 AS (
-    UPDATE subscriber_lists SET status='unsubscribed'
-    WHERE $9 = 'unsubscribe' AND (SELECT num FROM num) >= $8 AND subscriber_id = (SELECT id FROM sub) AND (SELECT status FROM sub) != 'blocklisted'
-),
-bounce AS (
-    -- Record the bounce if the subscriber is not already blocklisted;
-    INSERT INTO bounces (subscriber_id, campaign_id, type, source, meta, created_at)
-    SELECT (SELECT id FROM sub), (SELECT id FROM camp), $4, $5, $6, $7
-    WHERE NOT EXISTS (SELECT 1 WHERE (SELECT status FROM sub) = 'blocklisted' OR (SELECT num FROM num) > $8)
 )
--- This delete  will only run when $9 = 'delete' and the number of bounces exceed $8.
-DELETE FROM subscribers
-    WHERE $9 = 'delete' AND (SELECT num FROM num) >= $8 AND id = (SELECT id FROM sub);
+INSERT INTO bounces (
+    subscriber_id, campaign_id, type, source, meta, created_at,
+    event_key, report_id, report_identity, recipient_key
+)
+SELECT s.id, c.id, $4::bounce_type, $5, $6::jsonb, $7,
+       NULLIF($8, ''), NULLIF($9, ''), NULLIF($10, ''), NULLIF($11, '')
+FROM sub s
+LEFT JOIN camp c ON TRUE
+ON CONFLICT (event_key) WHERE event_key IS NOT NULL AND event_key <> ''
+DO UPDATE SET event_key = EXCLUDED.event_key
+RETURNING subscriber_id, type;
+
+-- name: apply-bounce-threshold
+-- Apply the configured stop action after counting all persisted events for a
+-- subscriber/type. The caller locks the subscriber row first; this statement
+-- is kept as the canonical SQL operation for deployments that call it directly.
+WITH event_count AS (
+    SELECT COUNT(*) AS n
+    FROM bounces
+    WHERE subscriber_id = $1 AND type = $2::bounce_type
+),
+blocked AS (
+    UPDATE subscribers SET status = 'blocklisted', updated_at = NOW()
+    WHERE $3 = 'blocklist'
+      AND id = $1
+      AND status <> 'blocklisted'
+      AND (SELECT n FROM event_count) >= $4
+    RETURNING id
+),
+unsubscribed AS (
+    UPDATE subscriber_lists sl SET status = 'unsubscribed', updated_at = NOW()
+    WHERE $3 = 'unsubscribe'
+      AND sl.subscriber_id = $1
+      AND sl.status <> 'unsubscribed'
+      AND (SELECT n FROM event_count) >= $4
+),
+deleted AS (
+    DELETE FROM subscribers
+    WHERE $3 = 'delete'
+      AND id = $1
+      AND (SELECT n FROM event_count) >= $4
+    RETURNING id
+)
+SELECT (SELECT n FROM event_count) AS bounce_count,
+       (SELECT id FROM blocked) AS blocked_subscriber_id,
+       (SELECT id FROM deleted) AS deleted_subscriber_id;
 
 -- name: query-bounces
 SELECT COUNT(*) OVER () AS total,
