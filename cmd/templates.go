@@ -221,10 +221,42 @@ func (a *App) CreateTemplate(c *echo.Context) error {
 
 // UpdateTemplate handles template modification.
 func (a *App) UpdateTemplate(c *echo.Context) error {
+	id := getID(c)
+
+	// Load the stored template so a name-only request cannot replace the
+	// subject/body with zero values or the old name.
+	current, err := a.core.GetTemplate(id, false)
+	if err != nil {
+		return err
+	}
+
 	var o models.Template
 	if err := c.Bind(&o); err != nil {
 		return err
 	}
+
+	// Type is not updatable through the SQL query. Use the persisted type for
+	// validation and cache compilation even when the request omits it.
+	o.ID = id
+	o.Type = current.Type
+	if strings.TrimSpace(o.Name) == "" {
+		o.Name = current.Name
+	}
+	if o.Type == models.TemplateTypeTx {
+		if strings.TrimSpace(o.Subject) == "" {
+			o.Subject = current.Subject
+		}
+	} else {
+		// Subjects belong to campaigns, not campaign templates.
+		o.Subject = ""
+	}
+	if o.Body == "" {
+		o.Body = current.Body
+	}
+	if !o.BodySource.Valid {
+		o.BodySource = current.BodySource
+	}
+
 	if err := a.validateTemplate(o); err != nil {
 		return err
 	}
@@ -245,7 +277,6 @@ func (a *App) UpdateTemplate(c *echo.Context) error {
 	}
 
 	// Update the template in the DB.
-	id := getID(c)
 	out, err := a.core.UpdateTemplate(id, o.Name, o.Subject, []byte(o.Body), o.BodySource)
 	if err != nil {
 		return err
@@ -253,11 +284,13 @@ func (a *App) UpdateTemplate(c *echo.Context) error {
 
 	// If it's a transactional template, cache it.
 	if out.Type == models.TemplateTypeTx {
+		// Cache the fully merged and compiled template instead of a partial
+		// name-only payload with empty subject/body.
+		o.ID = out.ID
 		a.manager.CacheTpl(out.ID, &o)
 	}
 
 	return c.JSON(http.StatusOK, okResp{out})
-
 }
 
 // TemplateSetDefault handles template modification.

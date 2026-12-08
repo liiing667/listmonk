@@ -76,6 +76,7 @@ type Queries struct {
 	GetCampaignStats      *sqlx.Stmt `query:"get-campaign-stats"`
 	GetCampaignStatus     *sqlx.Stmt `query:"get-campaign-status"`
 	GetArchivedCampaigns  *sqlx.Stmt `query:"get-archived-campaigns"`
+	GetArchiveList        *sqlx.Stmt `query:"get-archive-list"`
 	CampaignHasLists      *sqlx.Stmt `query:"campaign-has-lists"`
 
 	GetCampaignActivity       *sqlx.Stmt `query:"get-campaign-activity"`

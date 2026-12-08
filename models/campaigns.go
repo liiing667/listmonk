@@ -112,6 +112,24 @@ type Campaign struct {
 	Total int `db:"total" json:"-"`
 }
 
+// ArchiveSummary contains only the metadata needed by the public archive
+// directory. In particular, it intentionally excludes campaign and template
+// bodies so listing large historical archives does not load megabytes per
+// row or retain rendered message bytes.
+type ArchiveSummary struct {
+	ID          int             `db:"id" json:"id"`
+	UUID        string          `db:"uuid" json:"uuid"`
+	Name        string          `db:"name" json:"name"`
+	Subject     string          `db:"subject" json:"subject"`
+	CreatedAt   null.Time       `db:"created_at" json:"created_at"`
+	SendAt      null.Time       `db:"send_at" json:"send_at"`
+	ArchiveSlug null.String     `db:"archive_slug" json:"archive_slug"`
+	ArchiveMeta json.RawMessage `db:"archive_meta" json:"-"`
+
+	// Total is repeated by COUNT(*) OVER() on every row.
+	Total int `db:"total" json:"-"`
+}
+
 // CampaignMeta contains fields tracking a campaign's progress.
 type CampaignMeta struct {
 	CampaignID int `db:"campaign_id" json:"-"`

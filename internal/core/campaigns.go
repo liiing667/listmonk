@@ -164,6 +164,24 @@ func (c *Core) GetArchivedCampaigns(offset, limit int, listUUID string) (models.
 	return out, total, nil
 }
 
+// GetArchiveList returns metadata-only public archive directory rows in the
+// same order and pagination semantics as GetArchivedCampaigns.
+func (c *Core) GetArchiveList(offset, limit int, listUUID string) ([]models.ArchiveSummary, int, error) {
+	var out []models.ArchiveSummary
+	if err := c.q.GetArchiveList.Select(&out, offset, limit, listUUID); err != nil {
+		c.log.Printf("error fetching public archive list: %v", err)
+		return []models.ArchiveSummary{}, 0, echo.NewHTTPError(http.StatusInternalServerError,
+			c.i18n.Ts("globals.messages.errorFetching", "name", "{globals.terms.campaign}", "error", pqErrMsg(err)))
+	}
+
+	total := 0
+	if len(out) > 0 {
+		total = out[0].Total
+	}
+
+	return out, total, nil
+}
+
 // CreateCampaign creates a new campaign.
 func (c *Core) CreateCampaign(o models.Campaign, listIDs []int, mediaIDs []int) (models.Campaign, error) {
 	uu, err := uuid.NewV4()

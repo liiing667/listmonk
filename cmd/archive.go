@@ -16,7 +16,9 @@ import (
 )
 
 type campArchive struct {
+	ID        int       `json:"id"`
 	UUID      string    `json:"uuid"`
+	Name      string    `json:"name,omitempty"`
 	Subject   string    `json:"subject"`
 	Content   string    `json:"content"`
 	CreatedAt null.Time `json:"created_at"`
@@ -211,6 +213,13 @@ func (a *App) ListArchivePage(c *echo.Context) error {
 
 // getCampaignArchives fetches the public campaign archives from the DB.
 func (a *App) getCampaignArchives(offset, limit int, renderBody bool, listUUID string) ([]campArchive, int, error) {
+	// Directory listings only need identity, rendered subject, dates and
+	// links. Use the metadata-only query and per-item subject rendering so a
+	// 1 MiB historical body cannot enter the directory path.
+	if !renderBody {
+		return a.getArchiveDirectory(offset, limit, listUUID)
+	}
+
 	pubCamps, total, err := a.core.GetArchivedCampaigns(offset, limit, listUUID)
 	if err != nil {
 		return []campArchive{}, total, echo.NewHTTPError(http.StatusInternalServerError, a.i18n.T("public.errorFetchingCampaign"))
@@ -252,6 +261,89 @@ func (a *App) getCampaignArchives(offset, limit int, renderBody bool, listUUID s
 	}
 
 	return out, total, nil
+}
+
+// getArchiveDirectory builds the metadata-only public directory response.
+// Each row is rendered and mapped independently so one malformed historical
+// archive cannot prevent the remaining entries from being listed.
+func (a *App) getArchiveDirectory(offset, limit int, listUUID string) ([]campArchive, int, error) {
+	rows, total, err := a.core.GetArchiveList(offset, limit, listUUID)
+	if err != nil {
+		return []campArchive{}, total, err
+	}
+
+	out := make([]campArchive, 0, len(rows))
+	for _, row := range rows {
+		archive := campArchive{
+			ID:        row.ID,
+			UUID:      row.UUID,
+			Name:      row.Name,
+			Subject:   a.renderArchiveSubject(row),
+			CreatedAt: row.CreatedAt,
+			SendAt:    row.SendAt,
+		}
+
+		// The campaign may have a custom slug.
+		if row.ArchiveSlug.Valid && strings.TrimSpace(row.ArchiveSlug.String) != "" {
+			archive.URL, _ = url.JoinPath(a.urlCfg.ArchiveURL, row.ArchiveSlug.String)
+		} else {
+			archive.URL, _ = url.JoinPath(a.urlCfg.ArchiveURL, row.UUID)
+		}
+
+		out = append(out, archive)
+	}
+
+	return out, total, nil
+}
+
+// renderArchiveSubject renders only the archive subject template using the
+// manually stored archive metadata. It never compiles or loads the campaign
+// body or archive template. Failures for one historical record fall back to
+// its stored subject rather than failing the whole directory.
+func (a *App) renderArchiveSubject(row models.ArchiveSummary) string {
+	subject := row.Subject
+	if !models.HasTplExpr(subject) {
+		return subject
+	}
+	if len(row.ArchiveMeta) == 0 {
+		return subject
+	}
+
+	var sub models.Subscriber
+	if err := json.Unmarshal(row.ArchiveMeta, &sub); err != nil {
+		a.log.Printf("error unmarshalling archive meta for campaign %d (%s): %v", row.ID, row.UUID, err)
+		return subject
+	}
+
+	// Archive metadata is user-set manually; use the deterministic dummy UUID
+	// used by full archive rendering.
+	sub.UUID = dummyUUID
+
+	camp := models.Campaign{
+		UUID:        row.UUID,
+		Subject:     row.Subject,
+		ArchiveMeta: row.ArchiveMeta,
+		ContentType: models.CampaignContentTypeRichtext,
+	}
+	if err := camp.CompileTemplate(a.manager.TemplateFuncs(&camp)); err != nil {
+		a.log.Printf("error compiling archive subject for campaign %d (%s): %v", row.ID, row.UUID, err)
+		return subject
+	}
+	if camp.SubjectTpl == nil {
+		return camp.Subject
+	}
+
+	var b bytes.Buffer
+	msg := manager.CampaignMessage{
+		Campaign:   &camp,
+		Subscriber: sub,
+	}
+	if err := camp.SubjectTpl.ExecuteTemplate(&b, models.ContentTpl, msg); err != nil {
+		a.log.Printf("error rendering archive subject for campaign %d (%s): %v", row.ID, row.UUID, err)
+		return subject
+	}
+
+	return b.String()
 }
 
 // compileArchiveCampaigns compiles the campaign template with the subscriber data.

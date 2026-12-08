@@ -14,10 +14,12 @@ INSERT INTO templates (name, type, subject, body, body_source) VALUES($1, $2, $3
 
 -- name: update-template
 UPDATE templates SET
-    name=(CASE WHEN $2 != '' THEN $2 ELSE name END),
-    subject=(CASE WHEN $3 != '' THEN $3 ELSE name END),
-    body=(CASE WHEN $4 != '' THEN $4 ELSE body END),
-    body_source=(CASE WHEN $5 != '' THEN $5 ELSE body_source END),
+    -- The HTTP handler merges omitted fields with the stored template before
+    -- calling this query, so every value here is the complete new state.
+    name=$2,
+    subject=$3,
+    body=$4,
+    body_source=$5,
     updated_at=NOW()
 WHERE id = $1;
 

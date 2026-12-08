@@ -117,6 +117,31 @@ SELECT COUNT(*) OVER () AS total, campaigns.*,
     ))
     ORDER by campaigns.started_at DESC NULLS LAST, campaigns.id DESC OFFSET $1 LIMIT $2;
 
+-- name: get-archive-list
+-- Metadata-only directory query. Bodies and template bodies are deliberately
+-- not selected; individual archive detail reads those separately.
+SELECT COUNT(*) OVER () AS total,
+    campaigns.id,
+    campaigns.uuid,
+    campaigns.name,
+    campaigns.subject,
+    campaigns.created_at,
+    campaigns.send_at,
+    campaigns.archive_slug,
+    campaigns.archive_meta
+FROM campaigns
+WHERE campaigns.archive=true AND campaigns.type='regular' AND campaigns.status=ANY('{running, paused, finished}')
+AND ($3 = '' OR EXISTS (
+    SELECT 1 FROM campaign_lists
+    JOIN lists ON lists.id = campaign_lists.list_id
+    WHERE campaign_lists.campaign_id = campaigns.id
+      AND lists.uuid = NULLIF($3, '')::UUID
+      AND lists.type = 'public'
+))
+ORDER BY campaigns.started_at DESC NULLS LAST, campaigns.id DESC
+OFFSET $1
+LIMIT CASE WHEN $2 > 0 THEN $2 ELSE NULL END;
+
 -- name: get-campaign-stats
 -- This query is used to lazy load campaign stats (views, counts, list of lists) given a list of campaign IDs.
 -- The query returns results in the same order as the given campaign IDs, and for non-existent campaign IDs,

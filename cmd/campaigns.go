@@ -523,10 +523,6 @@ func (a *App) CreateCampaign(c *echo.Context) error {
 		o = c
 	}
 
-	if o.ArchiveTemplateID.Valid && o.ArchiveTemplateID.Int != 0 {
-		o.ArchiveTemplateID = o.TemplateID
-	}
-
 	out, err := a.core.CreateCampaign(o.Campaign, o.ListIDs, o.MediaIDs)
 	if err != nil {
 		return err

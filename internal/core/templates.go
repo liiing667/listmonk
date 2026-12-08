@@ -75,7 +75,49 @@ func (c *Core) UpdateTemplate(id int, name, subject string, body []byte, bodySou
 
 // SetDefaultTemplate sets a template as default.
 func (c *Core) SetDefaultTemplate(id int) error {
-	if _, err := c.q.SetDefaultTemplate.Exec(id); err != nil {
+	// Validate the target before the atomic switch. A missing template or a
+	// transactional/visual template must not clear the active default.
+	tpl, err := c.GetTemplate(id, false)
+	if err != nil {
+		return err
+	}
+	if tpl.Type != models.TemplateTypeCampaign {
+		return echo.NewHTTPError(http.StatusBadRequest,
+			c.i18n.Ts("globals.messages.invalidFields", "name", "type"))
+	}
+
+	// Switch the unique default inside one transaction. Clearing the existing
+	// default before setting the target also avoids a transient duplicate of
+	// the partial unique index during a CTE-based swap.
+	tx, err := c.db.Beginx()
+	if err != nil {
+		c.log.Printf("error beginning default template transaction: %v", err)
+		return echo.NewHTTPError(http.StatusInternalServerError,
+			c.i18n.Ts("globals.messages.errorUpdating", "name", "{globals.terms.template}", "error", pqErrMsg(err)))
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.Exec(`UPDATE templates SET is_default = false WHERE is_default = true`); err != nil {
+		c.log.Printf("error clearing default template: %v", err)
+		return echo.NewHTTPError(http.StatusInternalServerError,
+			c.i18n.Ts("globals.messages.errorUpdating", "name", "{globals.terms.template}", "error", pqErrMsg(err)))
+	}
+
+	res, err := tx.Exec(`UPDATE templates SET is_default = true, updated_at = NOW()
+		WHERE id = $1 AND type = 'campaign'`, id)
+	if err != nil {
+		c.log.Printf("error setting default template: %v", err)
+		return echo.NewHTTPError(http.StatusInternalServerError,
+			c.i18n.Ts("globals.messages.errorUpdating", "name", "{globals.terms.template}", "error", pqErrMsg(err)))
+	}
+
+	if n, _ := res.RowsAffected(); n != 1 {
+		return echo.NewHTTPError(http.StatusBadRequest,
+			c.i18n.Ts("globals.messages.invalidFields", "name", "type"))
+	}
+
+	if err := tx.Commit(); err != nil {
+		c.log.Printf("error committing default template switch: %v", err)
 		return echo.NewHTTPError(http.StatusInternalServerError,
 			c.i18n.Ts("globals.messages.errorUpdating", "name", "{globals.terms.template}", "error", pqErrMsg(err)))
 	}
